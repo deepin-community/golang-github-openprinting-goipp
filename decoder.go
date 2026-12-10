@@ -15,11 +15,27 @@ import (
 	"io"
 )
 
-// Type messageDecoder represents Message decoder
+// DecoderOptions represents message decoder options
+type DecoderOptions struct {
+	// EnableWorkarounds, if set to true, enables various workarounds
+	// for decoding IPP messages that violate IPP protocol specification
+	//
+	// Currently it includes the following workarounds:
+	// * Pantum M7300FDW violates collection encoding rules.
+	//   Instead of using TagMemberName, it uses named attributes
+	//   within the collection
+	//
+	// The list of implemented workarounds may grow in the
+	// future
+	EnableWorkarounds bool
+}
+
+// messageDecoder represents Message decoder
 type messageDecoder struct {
-	in  io.Reader // Input stream
-	off int       // Offset of last read
-	cnt int       // Count of read bytes
+	in  io.Reader      // Input stream
+	off int            // Offset of last read
+	cnt int            // Count of read bytes
+	opt DecoderOptions // Options
 }
 
 // Decode the message
@@ -52,8 +68,16 @@ func (md *messageDecoder) decode(m *Message) error {
 		var tag Tag
 		tag, err = md.decodeTag()
 
+		if err != nil {
+			break
+		}
+
 		if tag.IsDelimiter() {
 			prev = nil
+		}
+
+		if tag.IsGroup() {
+			m.Groups.Add(Group{tag, nil})
 		}
 
 		switch tag {
@@ -109,12 +133,25 @@ func (md *messageDecoder) decode(m *Message) error {
 			case attr.Name == "":
 				if prev != nil {
 					prev.Values.Add(attr.Values[0].T, attr.Values[0].V)
+
+					// Append value to the last Attribute of the
+					// last Group in the m.Groups
+					//
+					// Note, if we are here, this last Attribute definitely exists,
+					// because:
+					//   * prev != nil
+					//   * prev is set when new named attribute is added
+					//   * prev is reset when delimiter tag is encountered
+					gLast := &m.Groups[len(m.Groups)-1]
+					aLast := &gLast.Attrs[len(gLast.Attrs)-1]
+					aLast.Values.Add(attr.Values[0].T, attr.Values[0].V)
 				} else {
 					err = errors.New("Additional value without preceding attribute")
 				}
 			case group != nil:
 				group.Add(attr)
 				prev = &(*group)[len(*group)-1]
+				m.Groups[len(m.Groups)-1].Add(attr)
 			default:
 				err = errors.New("Attribute without a group")
 			}
@@ -129,9 +166,36 @@ func (md *messageDecoder) decode(m *Message) error {
 }
 
 // Decode a Collection
+//
+// Collection is like a nested object - an attribute which value is a sequence
+// of named attributes. Collections can be nested.
+//
+// Wire format:
+//
+//	ATTR: Tag = TagBeginCollection,            - the outer attribute that
+//	      Name = "name", value - ignored         contains the collection
+//
+//	ATTR: Tag = TagMemberName, name = "",      - member name \
+//	      value - string, name of the next                    |
+//	      member                                              | repeated for
+//	                                                          | each member
+//	ATTR: Tag = any attribute tag, name = "",  - repeated for |
+//	      value = member value                   multi-value /
+//	                                             members
+//
+//	ATTR: Tag = TagEndCollection, name = "",
+//	      value - ignored
+//
+// The format looks a bit baroque, but please note that it was added
+// in the IPP 2.0. For IPP 1.x collection looks like a single multi-value
+// TagBeginCollection attribute (attributes without names considered
+// next value for the previously defined named attributes) and so
+// 1.x parser silently ignores collections and doesn't get confused
+// with them.
 func (md *messageDecoder) decodeCollection() (Collection, error) {
 	collection := make(Collection, 0)
-	//var name string
+
+	memberName := ""
 
 	for {
 		tag, err := md.decodeTag()
@@ -141,20 +205,14 @@ func (md *messageDecoder) decodeCollection() (Collection, error) {
 
 		// Delimiter cannot be inside a collection
 		if tag.IsDelimiter() {
-			err = fmt.Errorf("collection: unexpected %s", tag)
+			err = fmt.Errorf("Collection: unexpected tag %s", tag)
 			return nil, err
 		}
 
-		// We are about to finish with current attribute (if any),
-		// either because we've got an end of collection, or a next
-		// attribute name. Check that we are leaving the current
-		// attribute in a consistent state (i.e., with at least one value)
-		if tag == TagMemberName || tag == TagEndCollection {
-			l := len(collection)
-			if l > 0 && len(collection[l-1].Values) == 0 {
-				err = fmt.Errorf("collection: unexpected %s, expected value tag", tag)
-				return nil, err
-			}
+		// Check for TagMemberName without the subsequent value attribute
+		if (tag == TagMemberName || tag == TagEndCollection) && memberName != "" {
+			err = fmt.Errorf("Collection: unexpected %s, expected value tag", tag)
+			return nil, err
 		}
 
 		// Fetch next attribute
@@ -164,36 +222,48 @@ func (md *messageDecoder) decodeCollection() (Collection, error) {
 		}
 
 		// Process next attribute
-		switch {
-		case tag == TagEndCollection:
+		switch tag {
+		case TagEndCollection:
 			return collection, nil
 
-		case tag == TagMemberName:
-			attr.Name = string(attr.Values[0].V.(String))
-			attr.Values = nil
-
-			if attr.Name == "" {
-				err = fmt.Errorf("collection: %s contains empty attribute name", tag)
+		case TagMemberName:
+			memberName = string(attr.Values[0].V.(String))
+			if memberName == "" {
+				err = fmt.Errorf("Collection: %s value is empty", tag)
 				return nil, err
 			}
 
-			collection = append(collection, attr)
-
-		case len(collection) == 0:
-			// We've got a value without preceding TagMemberName
-			err = fmt.Errorf("collection: unexpected %s, expected %s", tag, TagMemberName)
-			return nil, err
+		case TagBeginCollection:
+			// Decode nested collection
+			attr.Values[0].V, err = md.decodeCollection()
+			if err != nil {
+				return nil, err
+			}
+			fallthrough
 
 		default:
-			if tag == TagBeginCollection {
-				attr.Values[0].V, err = md.decodeCollection()
-				if err != nil {
-					return nil, err
-				}
+			if md.opt.EnableWorkarounds &&
+				memberName == "" && attr.Name != "" {
+				// Workaround for: Pantum M7300FDW
+				//
+				// This device violates collection encoding rules.
+				// Instead of using TagMemberName, it uses named
+				// attributes within the collection
+				memberName = attr.Name
 			}
 
-			l := len(collection)
-			collection[l-1].Values.Add(tag, attr.Values[0].V)
+			if memberName != "" {
+				attr.Name = memberName
+				collection = append(collection, attr)
+				memberName = ""
+			} else if len(collection) > 0 {
+				l := len(collection)
+				collection[l-1].Values.Add(tag, attr.Values[0].V)
+			} else {
+				// We've got a value without preceding TagMemberName
+				err = fmt.Errorf("Collection: unexpected %s, expected %s", tag, TagMemberName)
+				return nil, err
+			}
 		}
 	}
 }
@@ -201,6 +271,7 @@ func (md *messageDecoder) decodeCollection() (Collection, error) {
 // Decode a tag
 func (md *messageDecoder) decodeTag() (Tag, error) {
 	t, err := md.decodeU8()
+
 	return Tag(t), err
 }
 
@@ -217,6 +288,15 @@ func (md *messageDecoder) decodeCode() (Code, error) {
 }
 
 // Decode a single attribute
+//
+// Wire format:
+//
+//	1   byte:   Tag
+//	2+N bytes:  Name length (2 bytes) + name string
+//	2+N bytes:  Value length (2 bytes) + value bytes
+//
+// For the extended tag format, Tag is encoded as TagExtension and
+// 4 bytes of the actual tag value prepended to the value bytes
 func (md *messageDecoder) decodeAttribute(tag Tag) (Attribute, error) {
 	var attr Attribute
 	var value []byte
@@ -241,14 +321,12 @@ func (md *messageDecoder) decodeAttribute(tag Tag) (Attribute, error) {
 		}
 
 		t := binary.BigEndian.Uint32(value[:4])
-		value = value[4:]
 
 		if t > 0x7fffffff {
-			err = errors.New("Extension tag out of range")
+			err = fmt.Errorf(
+				"Extension tag 0x%8.8x out of range", t)
 			goto ERROR
 		}
-
-		tag = Tag(t)
 	}
 
 	// Unpack value
@@ -320,8 +398,11 @@ func (md *messageDecoder) read(data []byte) error {
 		if n > 0 {
 			md.cnt += n
 			data = data[n:]
-		} else if err != nil {
+		} else {
 			md.off = md.cnt
+			if err == nil || err == io.EOF {
+				err = errors.New("Message truncated")
+			}
 			return err
 		}
 

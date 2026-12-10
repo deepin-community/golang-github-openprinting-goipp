@@ -9,6 +9,7 @@
 package goipp
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -41,10 +42,10 @@ func (me *messageEncoder) encode(m *Message) error {
 	}
 
 	// Encode attributes
-	for _, grp := range m.attrGroups() {
-		err = me.encodeTag(grp.tag)
+	for _, grp := range m.AttrGroups() {
+		err = me.encodeTag(grp.Tag)
 		if err == nil {
-			for _, attr := range grp.attrs {
+			for _, attr := range grp.Attrs {
 				if attr.Name == "" {
 					err = errors.New("Attribute without name")
 				} else {
@@ -87,6 +88,10 @@ func (me *messageEncoder) encodeAttr(attr Attribute, checkTag bool) error {
 		if checkTag {
 			if tag.IsDelimiter() || tag == TagMemberName || tag == TagEndCollection {
 				return fmt.Errorf("Tag %s cannot be used with value", tag)
+			}
+
+			if uint(tag) >= 0x100 {
+				return fmt.Errorf("Tag %s out of range", tag)
 			}
 		}
 
@@ -150,19 +155,14 @@ func (me *messageEncoder) encodeName(name string) error {
 func (me *messageEncoder) encodeValue(tag Tag, v Value) error {
 	// Check Value type vs the Tag
 	tagType := tag.Type()
-	switch tagType {
-	case TypeInvalid:
-		return fmt.Errorf("Tag %s cannot be used for value", tag)
-	case TypeVoid:
+	if tagType == TypeVoid {
 		v = Void{} // Ignore supplied value
-	default:
-		if tagType != v.Type() {
-			return fmt.Errorf("Tag %s: %s value required, %s present",
-				tag, tagType, v.Type())
-		}
+	} else if tagType != v.Type() {
+		return fmt.Errorf("Tag %s: %s value required, %s present",
+			tag, tagType, v.Type())
 	}
 
-	// Encode the value
+	// Convert Value to bytes in wire representation.
 	data, err := v.encode()
 	if err != nil {
 		return err
@@ -173,6 +173,21 @@ func (me *messageEncoder) encodeValue(tag Tag, v Value) error {
 			math.MaxInt16)
 	}
 
+	// TagExtension encoding rules enforcement.
+	if tag == TagExtension {
+		if len(data) < 4 {
+			return fmt.Errorf(
+				"Extension tag truncated (%d bytes)", len(data))
+		}
+
+		t := binary.BigEndian.Uint32(data)
+		if t > 0x7fffffff {
+			return fmt.Errorf(
+				"Extension tag 0x%8.8x out of range", t)
+		}
+	}
+
+	// Encode the value
 	err = me.encodeU16(uint16(len(data)))
 	if err == nil {
 		err = me.write(data)
@@ -197,7 +212,8 @@ func (me *messageEncoder) encodeCollection(tag Tag, collection Collection) error
 
 		err := me.encodeAttr(attrName, false)
 		if err == nil {
-			err = me.encodeAttr(Attribute{Name: "", Values: attr.Values}, true)
+			err = me.encodeAttr(
+				Attribute{Name: "", Values: attr.Values}, true)
 		}
 
 		if err != nil {

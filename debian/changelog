@@ -1,3 +1,14 @@
+golang-github-openprinting-goipp (1.2.0-1) unstable; urgency=medium
+
+  * New upstream version 1.2.0
+  * Add Group/Groups types for repeated attribute groups
+  * Add Formatter type replacing deprecated Message.Print
+  * Add DecoderOptions with workaround support
+  * Add Clone/DeepCopy/Similar methods across types
+  * Rename goipp_test.go to encdec_test.go with full test coverage
+
+ -- liuli <liuli@uniontech.com>  Thu, 10 Dec 2026 17:15:00 +0800
+
 golang-github-openprinting-goipp (1.0.0-2) unstable; urgency=medium
 
   * Remove myself from Uploaders
