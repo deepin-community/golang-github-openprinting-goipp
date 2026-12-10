@@ -12,10 +12,37 @@ import (
 	"fmt"
 )
 
-// Tag represents a tag used in a binary representation
-// of the IPP message
+// Tag represents a tag used in the binary representation of an IPP message.
+//
+// Normally, a Tag is a single-byte value ranging from 0x00 to 0xff.
+//
+// However, IPP also provides an extension tag mechanism that supports
+// 32-bit tags. When using this mechanism, the tag is set to [TagExtension],
+// and the actual 32-bit tag value is encoded as a big-endian integer
+// in the attribute value.
+//
+// This mechanism is described in RFC 8010, Section 3.5.2.
+//
+// To send an [Attribute] with an extended tag value:
+//
+//   - Set the value tag to TagExtension
+//   - Use [Binary] to represent the Attribute value
+//   - Encode the extended tag value as a big-endian integer in the first
+//     4 bytes of the attribute value
+//   - Note that the extended tag value must be within the allowed range
+//     (0x00000000 to 0x7fffffff, inclusive)
+//
+// The goipp library enforces these rules during message encoding and decoding.
+//
+// Note: This API has changed since version 1.1.0 of this library.
+// Previously, the library automatically converted tags with values exceeding
+// single-byte range into extended tag representation. However, this caused
+// issues during reception because automatically converted tags with extended
+// representation format but smaller values became indistinguishable from
+// normal tags with the same value, despite requiring different handling.
 type Tag int
 
+// Tag values
 const (
 	// Delimiter tags
 	TagZero                   Tag = 0x00 // Zero tag - used for separators
@@ -30,10 +57,10 @@ const (
 	TagDocumentGroup          Tag = 0x09 // Document group
 	TagSystemGroup            Tag = 0x0a // System group
 	TagFuture11Group          Tag = 0x0b // Future group 11
-	TagFuture12Group          Tag = 0x0c // Future group 11
-	TagFuture13Group          Tag = 0x0d // Future group 11
-	TagFuture14Group          Tag = 0x0e // Future group 11
-	TagFuture15Group          Tag = 0x0f // Future group 11
+	TagFuture12Group          Tag = 0x0c // Future group 12
+	TagFuture13Group          Tag = 0x0d // Future group 13
+	TagFuture14Group          Tag = 0x0e // Future group 14
+	TagFuture15Group          Tag = 0x0f // Future group 15
 
 	// Value tags
 	TagUnsupportedValue Tag = 0x10 // Unsupported value
@@ -69,7 +96,12 @@ const (
 
 // IsDelimiter returns true for delimiter tags
 func (tag Tag) IsDelimiter() bool {
-	return tag < 0x10
+	return uint(tag) < 0x10
+}
+
+// IsGroup returns true for group tags
+func (tag Tag) IsGroup() bool {
+	return tag.IsDelimiter() && tag != TagZero && tag != TagEnd
 }
 
 // Type returns Type of Value that corresponds to the tag
@@ -86,7 +118,7 @@ func (tag Tag) Type() Type {
 		return TypeBoolean
 
 	case TagUnsupportedValue, TagDefault, TagUnknown, TagNotSettable,
-		TagDeleteAttr, TagAdminDefine:
+		TagNoValue, TagDeleteAttr, TagAdminDefine:
 		// These tags not expected to have value
 		return TypeVoid
 
@@ -112,6 +144,9 @@ func (tag Tag) Type() Type {
 	case TagEndCollection:
 		return TypeVoid
 
+	case TagExtension:
+		return TypeBinary
+
 	default:
 		return TypeBinary
 	}
@@ -119,86 +154,60 @@ func (tag Tag) Type() Type {
 
 // String() returns a tag name, as defined by RFC 8010
 func (tag Tag) String() string {
-	switch tag {
-	case TagZero:
-		return "zero"
-	case TagOperationGroup:
-		return "operation-attributes-tag"
-	case TagJobGroup:
-		return "job-attributes-tag"
-	case TagEnd:
-		return "end-of-attributes-tag"
-	case TagPrinterGroup:
-		return "printer-attributes-tag"
-	case TagUnsupportedGroup:
-		return "unsupported-attributes-tag"
-	case TagSubscriptionGroup:
-		return "subscription-attributes-tag"
-	case TagEventNotificationGroup:
-		return "event-notification-attributes-tag"
-	case TagResourceGroup:
-		return "resource-attributes-tag"
-	case TagDocumentGroup:
-		return "document-attributes-tag"
-	case TagSystemGroup:
-		return "system-attributes-tag"
-
-	// Value tags
-	case TagUnsupportedValue:
-		return "unsupported"
-	case TagDefault:
-		return "default"
-	case TagUnknown:
-		return "unknown"
-	case TagNoValue:
-		return "no-value"
-	case TagNotSettable:
-		return "not-settable"
-	case TagDeleteAttr:
-		return "delete-attribute"
-	case TagAdminDefine:
-		return "admin-define"
-	case TagInteger:
-		return "integer"
-	case TagBoolean:
-		return "boolean"
-	case TagEnum:
-		return "enum"
-	case TagString:
-		return "octetString"
-	case TagDateTime:
-		return "dateTime"
-	case TagResolution:
-		return "resolution"
-	case TagRange:
-		return "rangeOfInteger"
-	case TagBeginCollection:
-		return "collection"
-	case TagTextLang:
-		return "textWithLanguage"
-	case TagNameLang:
-		return "nameWithLanguage"
-	case TagEndCollection:
-		return "endCollection"
-	case TagText:
-		return "textWithoutLanguage"
-	case TagName:
-		return "nameWithoutLanguage"
-	case TagKeyword:
-		return "keyword"
-	case TagURI:
-		return "uri"
-	case TagURIScheme:
-		return "uriScheme"
-	case TagCharset:
-		return "charset"
-	case TagLanguage:
-		return "naturalLanguage"
-	case TagMimeType:
-		return "mimeMediaType"
-	case TagMemberName:
-		return "memberAttrName"
+	if 0 <= tag && int(tag) < len(tagNames) {
+		if s := tagNames[tag]; s != "" {
+			return s
+		}
 	}
 
-	return fmt.Sprintf("0x%2.2x", int(tag))
+	if tag < 0x100 {
+		return fmt.Sprintf("0x%2.2x", uint32(tag))
+	}
+
+	return fmt.Sprintf("0x%8.8x", uint(tag))
+}
+
+var tagNames = [...]string{
+	// Delimiter tags
+	TagZero:                   "zero",
+	TagOperationGroup:         "operation-attributes-tag",
+	TagJobGroup:               "job-attributes-tag",
+	TagEnd:                    "end-of-attributes-tag",
+	TagPrinterGroup:           "printer-attributes-tag",
+	TagUnsupportedGroup:       "unsupported-attributes-tag",
+	TagSubscriptionGroup:      "subscription-attributes-tag",
+	TagEventNotificationGroup: "event-notification-attributes-tag",
+	TagResourceGroup:          "resource-attributes-tag",
+	TagDocumentGroup:          "document-attributes-tag",
+	TagSystemGroup:            "system-attributes-tag",
+
+	// Value tags
+	TagUnsupportedValue: "unsupported",
+	TagDefault:          "default",
+	TagUnknown:          "unknown",
+	TagNoValue:          "no-value",
+	TagNotSettable:      "not-settable",
+	TagDeleteAttr:       "delete-attribute",
+	TagAdminDefine:      "admin-define",
+	TagInteger:          "integer",
+	TagBoolean:          "boolean",
+	TagEnum:             "enum",
+	TagString:           "octetString",
+	TagDateTime:         "dateTime",
+	TagResolution:       "resolution",
+	TagRange:            "rangeOfInteger",
+	TagBeginCollection:  "collection",
+	TagTextLang:         "textWithLanguage",
+	TagNameLang:         "nameWithLanguage",
+	TagEndCollection:    "endCollection",
+	TagText:             "textWithoutLanguage",
+	TagName:             "nameWithoutLanguage",
+	TagKeyword:          "keyword",
+	TagURI:              "uri",
+	TagURIScheme:        "uriScheme",
+	TagCharset:          "charset",
+	TagLanguage:         "naturalLanguage",
+	TagMimeType:         "mimeMediaType",
+	TagMemberName:       "memberAttrName",
+	TagExtension:        "extension",
 }
